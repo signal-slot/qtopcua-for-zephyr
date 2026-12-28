@@ -69,7 +69,9 @@ private slots:
 
 private:
     friend class QOpen62541Node;
+#if QT_CONFIG(thread)
     QThread *m_thread;
+#endif
     Open62541AsyncBackend *m_backend;
 
 #ifdef UA_ENABLE_ENCRYPTION

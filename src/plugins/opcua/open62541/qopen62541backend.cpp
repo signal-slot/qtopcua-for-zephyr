@@ -1269,9 +1269,17 @@ void Open62541AsyncBackend::iterateClient()
     if (!m_uaclient)
         return;
 
+#if QT_CONFIG(thread)
+    // The backend has a thread of its own, so it can wait for the network here.
+    const quint32 waitMs = std::max<quint32>(1, m_clientIterateInterval / 2);
+#else
+    // The backend shares the thread with the event loop: waiting here would hold up
+    // everything else for half of each interval. The timers bring the next iteration.
+    const quint32 waitMs = 0;
+#endif
+
     // If BADSERVERNOTCONNECTED is returned, the subscriptions are gone and local information can be deleted.
-    if (UA_Client_run_iterate(m_uaclient,
-                              std::max<quint32>(1, m_clientIterateInterval / 2)) == UA_STATUSCODE_BADSERVERNOTCONNECTED) {
+    if (UA_Client_run_iterate(m_uaclient, waitMs) == UA_STATUSCODE_BADSERVERNOTCONNECTED) {
         qCWarning(QT_OPCUA_PLUGINS_OPEN62541) << "Unable to send publish request";
         cleanupSubscriptions();
     }
