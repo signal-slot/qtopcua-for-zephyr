@@ -61,8 +61,15 @@ void QOpcUaClientImpl::connectBackendWithClient(QOpcUaBackend *backend)
     connect(backend, &QOpcUaBackend::addReferenceFinished, this, &QOpcUaClientImpl::addReferenceFinished);
     connect(backend, &QOpcUaBackend::deleteReferenceFinished, this, &QOpcUaClientImpl::deleteReferenceFinished);
     // This needs to be blocking queued because it is called from another thread, which needs to wait for a result.
-    connect(backend, &QOpcUaBackend::connectError, this, &QOpcUaClientImpl::connectError, Qt::BlockingQueuedConnection);
-    connect(backend, &QOpcUaBackend::passwordForPrivateKeyRequired, this, &QOpcUaClientImpl::passwordForPrivateKeyRequired, Qt::BlockingQueuedConnection);
+    // In a Qt without threads the backend lives in this thread, where a blocking queued
+    // connection would deadlock; a direct one gives the same: the result before the call returns.
+#if QT_CONFIG(thread)
+    constexpr auto waitingConnection = Qt::BlockingQueuedConnection;
+#else
+    constexpr auto waitingConnection = Qt::DirectConnection;
+#endif
+    connect(backend, &QOpcUaBackend::connectError, this, &QOpcUaClientImpl::connectError, waitingConnection);
+    connect(backend, &QOpcUaBackend::passwordForPrivateKeyRequired, this, &QOpcUaClientImpl::passwordForPrivateKeyRequired, waitingConnection);
     connect(backend, &QOpcUaBackend::registerNodesFinished, this, &QOpcUaClientImpl::registerNodesFinished);
     connect(backend, &QOpcUaBackend::unregisterNodesFinished, this, &QOpcUaClientImpl::unregisterNodesFinished);
 }

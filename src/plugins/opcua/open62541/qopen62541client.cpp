@@ -55,13 +55,20 @@ QOpen62541Client::QOpen62541Client(const QVariantMap &backendProperties)
     if (ok)
         m_backend->m_asyncRequestTimeout = asyncRequestTimeout;
 
+    connectBackendWithClient(m_backend);
+#if QT_CONFIG(thread)
     m_thread = new QThread();
     m_thread->setObjectName("QOpen62541Client");
-    connectBackendWithClient(m_backend);
     m_backend->moveToThread(m_thread);
     connect(m_thread, &QThread::finished, m_thread, &QObject::deleteLater);
     connect(m_thread, &QThread::finished, m_backend, &QObject::deleteLater);
     m_thread->start();
+#else
+    // Without threads, QThread::start() starts nothing, and a backend moved to that thread
+    // would never run. The backend works in this thread then: the calls to it are queued
+    // as before and run from the event loop, and it polls open62541 without waiting
+    // (Open62541AsyncBackend::iterateClient()).
+#endif
 }
 
 QOpen62541Client::~QOpen62541Client()
@@ -72,10 +79,14 @@ QOpen62541Client::~QOpen62541Client()
     QObject::disconnect(m_backend, &Open62541AsyncBackend::passwordForPrivateKeyRequired,
                         this, &QOpcUaClientImpl::passwordForPrivateKeyRequired);
 
+#if QT_CONFIG(thread)
     if (m_thread->isRunning())
         m_thread->quit();
 
     m_thread->wait();
+#else
+    delete m_backend;
+#endif
 }
 
 void QOpen62541Client::connectToEndpoint(const QOpcUaEndpointDescription &endpoint)
