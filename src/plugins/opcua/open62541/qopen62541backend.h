@@ -9,9 +9,13 @@
 #include "qopen62541subscription.h"
 #include <private/qopcuabackend_p.h>
 
+#include <QtCore/qdeadlinetimer.h>
 #include <QtCore/qset.h>
 #include <QtCore/qstring.h>
 #include <QtCore/qtimer.h>
+
+#include <memory>
+#include <vector>
 
 QT_BEGIN_NAMESPACE
 
@@ -108,6 +112,33 @@ private:
     bool loadAllFilesInDirectory(const QString &location, UA_ByteString **target, qsizetype *size) const;
 
     void disconnectInternal(QOpcUaClient::ClientError error = QOpcUaClient::ClientError::NoError);
+    void finishDisconnect();
+    void deleteClient(QOpcUaClient::ClientError error);
+
+    // Connecting (UA_Client_connectAsync) and closing (UA_Client_disconnectAsync)
+    // without waiting; see startConnect(), finishConnect() and disconnectInternal().
+    void startConnect();
+    void finishConnect(UA_StatusCode result);
+    enum class ConnectState { Idle, Connecting, RetryPending, Closing };
+    ConnectState m_connectState = ConnectState::Idle;
+    QByteArray m_connectUrl;
+    QDeadlineTimer m_connectDeadline;
+    QDeadlineTimer m_closeDeadline;
+    QOpcUaClient::ClientError m_closeError = QOpcUaClient::NoError;
+    QOpcUaEndpointDescription m_pendingEndpoint;
+    bool m_hasPendingEndpoint = false;
+
+    // Endpoint and server discovery, each on a temporary client.
+    struct DiscoveryRequest;
+    void startDiscovery(std::unique_ptr<DiscoveryRequest> request);
+    void sendDiscoveryRequest(DiscoveryRequest &request);
+    void iterateHelperClients();
+    void reportDiscovery(const DiscoveryRequest &request);
+    static void asyncGetEndpointsCallback(UA_Client *client, void *userdata, UA_UInt32 requestId, void *response);
+    static void asyncFindServersCallback(UA_Client *client, void *userdata, UA_UInt32 requestId, void *response);
+    std::vector<std::unique_ptr<DiscoveryRequest>> m_discoveryRequests;
+    // Owned by the backend (parent), so it moves to the backend's thread with it.
+    QTimer m_helperClientTimer;
 
 #ifdef UA_ENABLE_ENCRYPTION
     bool setupClientConfigSecurity(const QOpcUaAuthenticationInformation &authInfo,
