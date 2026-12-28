@@ -20,6 +20,7 @@
 
 #include <QtCore/QDir>
 #include <QtCore/QFile>
+#include <QtCore/qdeadlinetimer.h>
 #include <QtCore/qloggingcategory.h>
 #include <QtCore/qstringlist.h>
 #include <QtCore/qurl.h>
@@ -36,12 +37,34 @@ using namespace Qt::Literals::StringLiterals;
 
 Q_DECLARE_LOGGING_CATEGORY(QT_OPCUA_PLUGINS_OPEN62541)
 
+// An endpoint or server discovery: a temporary client opens a SecureChannel
+// (no session), sends GetEndpoints or FindServers and is deleted when the
+// answer is there, the connection failed or the deadline passed. All of it
+// asynchronous; iterateHelperClients() drives it.
+struct Open62541AsyncBackend::DiscoveryRequest
+{
+    enum class Kind { Endpoints, Servers };
+
+    Kind kind = Kind::Endpoints;
+    QUrl url;
+    QStringList localeIds;
+    QStringList serverUris;
+    UA_Client *client = nullptr;
+    QDeadlineTimer deadline;
+    bool requestSent = false;
+    bool finished = false;
+    UA_StatusCode status = UA_STATUSCODE_GOOD;
+    QList<QOpcUaEndpointDescription> endpoints;
+    QList<QOpcUaApplicationDescription> servers;
+};
+
 Open62541AsyncBackend::Open62541AsyncBackend(QOpen62541Client *parent)
     : QOpcUaBackend()
     , m_uaclient(nullptr)
     , m_clientImpl(parent)
     , m_clientIterateInterval(50)
     , m_asyncRequestTimeout(15000)
+    , m_helperClientTimer(this)
     , m_clientIterateTimer(this)
     , m_clientIterateOnDemandTimer(this)
     , m_minPublishingInterval(0)
@@ -53,6 +76,9 @@ Open62541AsyncBackend::Open62541AsyncBackend(QOpen62541Client *parent)
     QObject::connect(&m_clientIterateOnDemandTimer, &QTimer::timeout,
                      this, &Open62541AsyncBackend::iterateClient);
 
+    QObject::connect(&m_helperClientTimer, &QTimer::timeout,
+                     this, &Open62541AsyncBackend::iterateHelperClients);
+
     QObject::connect(parent, &QOpcUaClientImpl::connectionSettingsChanged,
                      this, &Open62541AsyncBackend::handleConnectionSettingsChanged);
 }
@@ -62,6 +88,10 @@ Open62541AsyncBackend::~Open62541AsyncBackend()
     cleanupSubscriptions();
     if (m_uaclient)
         UA_Client_delete(m_uaclient);
+    // A request still open calls back into its DiscoveryRequest from
+    // UA_Client_delete(), so the client goes first.
+    for (const auto &request : m_discoveryRequests)
+        UA_Client_delete(request->client);
 }
 
 void Open62541AsyncBackend::readAttributes(quint64 handle, UA_NodeId id, QOpcUa::NodeAttributes attr, QString indexRange)
@@ -511,49 +541,12 @@ void Open62541AsyncBackend::open62541LogHandler (void *logContext, UA_LogLevel l
 
 void Open62541AsyncBackend::findServers(const QUrl &url, const QStringList &localeIds, const QStringList &serverUris)
 {
-    UA_ClientConfig initialConfig {};
-    initialConfig.logging = &m_open62541Logger;
-    UA_ClientConfig_setDefault(&initialConfig);
-
-    UA_Client *tmpClient = UA_Client_newWithConfig(&initialConfig);
-
-    UaDeleter<UA_Client> clientDeleter(tmpClient, UA_Client_delete);
-
-    UA_String *uaServerUris = nullptr;
-    if (!serverUris.isEmpty()) {
-        uaServerUris = static_cast<UA_String *>(UA_Array_new(serverUris.size(), &UA_TYPES[UA_TYPES_STRING]));
-        for (qsizetype i = 0; i < serverUris.size(); ++i)
-            QOpen62541ValueConverter::scalarFromQt(serverUris.at(i), &uaServerUris[i]);
-    }
-    UaArrayDeleter<UA_TYPES_STRING> serverUrisDeleter(uaServerUris, serverUris.size());
-
-    UA_String *uaLocaleIds = nullptr;
-    if (!localeIds.isEmpty()) {
-        uaLocaleIds = static_cast<UA_String *>(UA_Array_new(localeIds.size(), &UA_TYPES[UA_TYPES_STRING]));
-        for (qsizetype i = 0; i < localeIds.size(); ++i)
-            QOpen62541ValueConverter::scalarFromQt(localeIds.at(i), &uaLocaleIds[i]);
-    }
-    UaArrayDeleter<UA_TYPES_STRING> localeIdsDeleter(uaLocaleIds, localeIds.size());
-
-    size_t serversSize = 0;
-    UA_ApplicationDescription *servers = nullptr;
-
-    UA_StatusCode result = UA_Client_findServers(tmpClient, url.toString(QUrl::RemoveUserInfo).toUtf8().constData(),
-                                                 serverUris.size(), uaServerUris, localeIds.size(), uaLocaleIds,
-                                                 &serversSize, &servers);
-
-    UaArrayDeleter<UA_TYPES_APPLICATIONDESCRIPTION> serversDeleter(servers, serversSize);
-
-    QList<QOpcUaApplicationDescription> ret;
-
-    for (size_t i = 0; i < serversSize; ++i)
-        ret.append(QOpen62541ValueConverter::scalarToQt<QOpcUaApplicationDescription>(&servers[i]));
-
-    if (result != UA_STATUSCODE_GOOD) {
-        qCDebug(QT_OPCUA_PLUGINS_OPEN62541) << "Failed to get servers:" << static_cast<QOpcUa::UaStatusCode>(result);
-    }
-
-    emit findServersFinished(ret, static_cast<QOpcUa::UaStatusCode>(result), url);
+    auto request = std::make_unique<DiscoveryRequest>();
+    request->kind = DiscoveryRequest::Kind::Servers;
+    request->url = url;
+    request->localeIds = localeIds;
+    request->serverUris = serverUris;
+    startDiscovery(std::move(request));
 }
 
 void Open62541AsyncBackend::readNodeAttributes(const QList<QOpcUaReadItem> &nodesToRead)
@@ -997,19 +990,34 @@ void Open62541AsyncBackend::clientStateCallback(UA_Client *client,
                                                 UA_SessionState sessionState,
                                                 UA_StatusCode connectStatus)
 {
-    Q_UNUSED(channelState)
-    Q_UNUSED(sessionState)
-    Q_UNUSED(connectStatus)
-
     Open62541AsyncBackend *backend = static_cast<Open62541AsyncBackend *>(UA_Client_getContext(client));
     if (!backend)
         return;
+
+    // The client is deleted or connected again from outside this callback.
+    if (backend->m_connectState == ConnectState::RetryPending)
+        return; // iterateClient() connects again
+
+    if (backend->m_connectState == ConnectState::Connecting) {
+        // UA_Client_connectAsync() has finished when the session is activated or the connection failed.
+        if (connectStatus != UA_STATUSCODE_GOOD || sessionState == UA_SESSIONSTATE_ACTIVATED) {
+            QMetaObject::invokeMethod(backend, [backend, connectStatus]() {
+                backend->finishConnect(connectStatus);
+            }, Qt::QueuedConnection);
+        }
+        return;
+    }
+
+    if (backend->m_connectState == ConnectState::Closing) {
+        if (channelState == UA_SECURECHANNELSTATE_CLOSED)
+            QMetaObject::invokeMethod(backend, &Open62541AsyncBackend::finishDisconnect, Qt::QueuedConnection);
+        return;
+    }
 
     // The connection is gone, no need to keep iterating
     backend->m_clientIterateTimer.stop();
     backend->m_clientIterateOnDemandTimer.stop();
 
-    // UA_Client_disconnect() must be called from outside this callback
     QMetaObject::invokeMethod(backend, [backend]() {
         backend->disconnectInternal(QOpcUaClient::ConnectionError);
     }, Qt::QueuedConnection);
@@ -1024,7 +1032,14 @@ void Open62541AsyncBackend::inactivityCallback(UA_Client *client)
 
 void Open62541AsyncBackend::connectToEndpoint(const QOpcUaEndpointDescription &endpoint)
 {
-    disconnectInternal();
+    // A connection that is open or opening goes first, without waiting for
+    // the server; deleteClient() connects to this endpoint then.
+    if (m_uaclient) {
+        m_pendingEndpoint = endpoint;
+        m_hasPendingEndpoint = true;
+        disconnectInternal();
+        return;
+    }
 
     emit stateAndOrErrorChanged(QOpcUaClient::Connecting, QOpcUaClient::NoError);
 
@@ -1178,38 +1193,17 @@ void Open62541AsyncBackend::connectToEndpoint(const QOpcUaEndpointDescription &e
 
 void Open62541AsyncBackend::disconnectFromEndpoint()
 {
+    // No connect to an endpoint asked for while a connection was closing.
+    m_hasPendingEndpoint = false;
     disconnectInternal();
 }
 
 void Open62541AsyncBackend::requestEndpoints(const QUrl &url)
 {
-    UA_ClientConfig initialConfig {};
-    initialConfig.logging = &m_open62541Logger;
-    UA_ClientConfig_setDefault(&initialConfig);
-
-    UA_Client *tmpClient = UA_Client_newWithConfig(&initialConfig);
-
-    size_t numEndpoints = 0;
-    UA_EndpointDescription *endpoints = nullptr;
-    UA_StatusCode res = UA_Client_getEndpoints(tmpClient, url.toString(QUrl::RemoveUserInfo).toUtf8().constData(), &numEndpoints, &endpoints);
-    UaArrayDeleter<UA_TYPES_ENDPOINTDESCRIPTION> endpointDescriptionDeleter(endpoints, numEndpoints);
-    QList<QOpcUaEndpointDescription> ret;
-
-    using namespace QOpcUa;
-    if (res == UA_STATUSCODE_GOOD && numEndpoints) {
-        for (size_t i = 0; i < numEndpoints ; ++i)
-            ret.append(QOpen62541ValueConverter::scalarToQt<QOpcUaEndpointDescription>(&endpoints[i]));
-    } else {
-        if (res == UA_STATUSCODE_GOOD)
-            qWarning() << "Server returned an empty endpoint list";
-        else
-            qWarning() << "Failed to retrieve endpoints from " << url.toString(QUrl::RemoveUserInfo).toUtf8().constData()
-                       << "with status" << UA_StatusCode_name(res);
-    }
-
-    emit endpointsRequestFinished(ret, static_cast<QOpcUa::UaStatusCode>(res), url);
-
-    UA_Client_delete(tmpClient);
+    auto request = std::make_unique<DiscoveryRequest>();
+    request->kind = DiscoveryRequest::Kind::Endpoints;
+    request->url = url;
+    startDiscovery(std::move(request));
 }
 
 void Open62541AsyncBackend::handleConnectionSettingsChanged(const QOpcUaConnectionSettings &settings)
@@ -1268,6 +1262,31 @@ void Open62541AsyncBackend::iterateClient()
 {
     if (!m_uaclient)
         return;
+
+    // open62541 enforces the connect timeout only in its synchronous connect.
+    if (m_connectState == ConnectState::Connecting && m_connectDeadline.hasExpired()) {
+        finishConnect(UA_STATUSCODE_BADTIMEOUT);
+        return;
+    }
+    if (m_connectState == ConnectState::Closing) {
+        UA_SecureChannelState channelState;
+        UA_Client_getState(m_uaclient, &channelState, nullptr, nullptr);
+        if (channelState == UA_SECURECHANNELSTATE_CLOSED || m_closeDeadline.hasExpired()) {
+            finishDisconnect();
+            return;
+        }
+    }
+    // A connect after an untrusted certificate the user accepted starts again
+    // once the failed attempt's channel is closed (open62541 does not start a
+    // connection while one is still open).
+    if (m_connectState == ConnectState::RetryPending) {
+        UA_SecureChannelState channelState;
+        UA_Client_getState(m_uaclient, &channelState, nullptr, nullptr);
+        if (channelState == UA_SECURECHANNELSTATE_CLOSED) {
+            startConnect();
+            return;
+        }
+    }
 
 #if QT_CONFIG(thread)
     // The backend has a thread of its own, so it can wait for the network here.
@@ -1917,23 +1936,236 @@ bool Open62541AsyncBackend::loadAllFilesInDirectory(const QString &location, UA_
 
 void Open62541AsyncBackend::disconnectInternal(QOpcUaClient::ClientError error)
 {
-    m_clientIterateTimer.stop();
-    m_clientIterateOnDemandTimer.stop();
-
-    if (m_uaclient) {
-        // Disable the state callback, we will emit stateAndOrErrorChanged() here
-        UA_Client_getConfig(m_uaclient)->stateCallback = nullptr;
-        UA_Client_getConfig(m_uaclient)->inactivityCallback = nullptr;
+    if (!m_uaclient) {
+        cleanupSubscriptions();
+        return;
     }
+
+    // Not connected yet: there is no session to close.
+    if (m_connectState == ConnectState::Connecting || m_connectState == ConnectState::RetryPending) {
+        deleteClient(error);
+        return;
+    }
+
+    if (m_connectState == ConnectState::Closing)
+        return; // finishDisconnect() follows
+
+    UA_Client_getConfig(m_uaclient)->inactivityCallback = nullptr;
 
     cleanupSubscriptions();
 
-    if (m_uaclient) {
-        UA_Client_disconnect(m_uaclient);
-        UA_Client_delete(m_uaclient);
-        m_uaclient = nullptr;
-        emit stateAndOrErrorChanged(QOpcUaClient::Disconnected, error);
+    // Close the session without waiting for the answer: UA_Client_disconnect()
+    // would wait up to the request timeout, holding up the thread. The client
+    // is iterated on until its SecureChannel is closed (clientStateCallback())
+    // or the deadline passes, then finishDisconnect() deletes it; requests
+    // still open get their answer or are cancelled meanwhile, as before.
+    m_connectState = ConnectState::Closing;
+    m_closeError = error;
+    m_closeDeadline = QDeadlineTimer(UA_Client_getConfig(m_uaclient)->timeout);
+    const UA_StatusCode result = UA_Client_disconnectAsync(m_uaclient);
+    // A connection that is gone already (clientStateCallback()) has nothing to close.
+    UA_SecureChannelState channelState;
+    UA_Client_getState(m_uaclient, &channelState, nullptr, nullptr);
+    if (result != UA_STATUSCODE_GOOD || channelState == UA_SECURECHANNELSTATE_CLOSED) {
+        finishDisconnect();
+        return;
     }
+    if (!m_clientIterateTimer.isActive())
+        m_clientIterateTimer.start(m_clientIterateInterval);
+    triggerIterateClient();
+}
+
+void Open62541AsyncBackend::finishDisconnect()
+{
+    if (m_connectState != ConnectState::Closing || !m_uaclient)
+        return;
+    deleteClient(m_closeError);
+}
+
+void Open62541AsyncBackend::deleteClient(QOpcUaClient::ClientError error)
+{
+    m_connectState = ConnectState::Idle;
+    m_clientIterateTimer.stop();
+    m_clientIterateOnDemandTimer.stop();
+    UA_Client_getConfig(m_uaclient)->stateCallback = nullptr;
+    UA_Client_delete(m_uaclient);
+    m_uaclient = nullptr;
+    emit stateAndOrErrorChanged(QOpcUaClient::Disconnected, error);
+
+    // connectToEndpoint() while a connection was open or opening.
+    if (m_hasPendingEndpoint) {
+        m_hasPendingEndpoint = false;
+        connectToEndpoint(m_pendingEndpoint);
+    }
+}
+
+void Open62541AsyncBackend::startDiscovery(std::unique_ptr<DiscoveryRequest> request)
+{
+    UA_ClientConfig initialConfig {};
+    initialConfig.logging = &m_open62541Logger;
+    UA_ClientConfig_setDefault(&initialConfig);
+    request->deadline = QDeadlineTimer(initialConfig.timeout);
+    request->client = UA_Client_newWithConfig(&initialConfig);
+
+    const UA_StatusCode result = request->client
+            ? UA_Client_connectSecureChannelAsync(request->client,
+                                                  request->url.toString(QUrl::RemoveUserInfo).toUtf8().constData())
+            : UA_STATUSCODE_BADOUTOFMEMORY;
+    if (result != UA_STATUSCODE_GOOD) {
+        request->finished = true;
+        request->status = result;
+    }
+
+    // The result is reported from the event loop, also when it is known now.
+    m_discoveryRequests.push_back(std::move(request));
+    if (!m_helperClientTimer.isActive())
+        m_helperClientTimer.start(m_clientIterateInterval);
+}
+
+void Open62541AsyncBackend::sendDiscoveryRequest(DiscoveryRequest &request)
+{
+    request.requestSent = true;
+    const QByteArray url = request.url.toString(QUrl::RemoveUserInfo).toUtf8();
+    UA_StatusCode result = UA_STATUSCODE_BADINTERNALERROR;
+
+    if (request.kind == DiscoveryRequest::Kind::Endpoints) {
+        UA_GetEndpointsRequest req;
+        UA_GetEndpointsRequest_init(&req);
+        req.endpointUrl = UA_STRING(const_cast<char *>(url.constData()));
+        result = __UA_Client_AsyncService(request.client, &req, &UA_TYPES[UA_TYPES_GETENDPOINTSREQUEST],
+                                          asyncGetEndpointsCallback, &UA_TYPES[UA_TYPES_GETENDPOINTSRESPONSE],
+                                          &request, nullptr);
+    } else {
+        UA_String *uaServerUris = nullptr;
+        if (!request.serverUris.isEmpty()) {
+            uaServerUris = static_cast<UA_String *>(UA_Array_new(request.serverUris.size(), &UA_TYPES[UA_TYPES_STRING]));
+            for (qsizetype i = 0; i < request.serverUris.size(); ++i)
+                QOpen62541ValueConverter::scalarFromQt(request.serverUris.at(i), &uaServerUris[i]);
+        }
+        UaArrayDeleter<UA_TYPES_STRING> serverUrisDeleter(uaServerUris, request.serverUris.size());
+
+        UA_String *uaLocaleIds = nullptr;
+        if (!request.localeIds.isEmpty()) {
+            uaLocaleIds = static_cast<UA_String *>(UA_Array_new(request.localeIds.size(), &UA_TYPES[UA_TYPES_STRING]));
+            for (qsizetype i = 0; i < request.localeIds.size(); ++i)
+                QOpen62541ValueConverter::scalarFromQt(request.localeIds.at(i), &uaLocaleIds[i]);
+        }
+        UaArrayDeleter<UA_TYPES_STRING> localeIdsDeleter(uaLocaleIds, request.localeIds.size());
+
+        UA_FindServersRequest req;
+        UA_FindServersRequest_init(&req);
+        req.endpointUrl = UA_STRING(const_cast<char *>(url.constData()));
+        req.serverUrisSize = request.serverUris.size();
+        req.serverUris = uaServerUris;
+        req.localeIdsSize = request.localeIds.size();
+        req.localeIds = uaLocaleIds;
+        // The request is encoded before this returns, so the arrays may go then.
+        result = __UA_Client_AsyncService(request.client, &req, &UA_TYPES[UA_TYPES_FINDSERVERSREQUEST],
+                                          asyncFindServersCallback, &UA_TYPES[UA_TYPES_FINDSERVERSRESPONSE],
+                                          &request, nullptr);
+    }
+
+    if (result != UA_STATUSCODE_GOOD) {
+        request.finished = true;
+        request.status = result;
+    }
+}
+
+void Open62541AsyncBackend::iterateHelperClients()
+{
+    for (const auto &request : m_discoveryRequests) {
+        if (request->finished)
+            continue;
+        UA_Client_run_iterate(request->client, 0);
+        if (request->finished)
+            continue; // answered in the callback
+
+        UA_SecureChannelState channelState;
+        UA_StatusCode connectStatus = UA_STATUSCODE_GOOD;
+        UA_Client_getState(request->client, &channelState, nullptr, &connectStatus);
+        if (connectStatus != UA_STATUSCODE_GOOD) {
+            request->finished = true;
+            request->status = connectStatus;
+        } else if (!request->requestSent && channelState == UA_SECURECHANNELSTATE_OPEN) {
+            sendDiscoveryRequest(*request);
+        }
+        if (!request->finished && request->deadline.hasExpired()) {
+            request->finished = true;
+            request->status = UA_STATUSCODE_BADTIMEOUT;
+        }
+    }
+
+    // Take the finished requests out before reporting them: a slot may start new ones.
+    std::vector<std::unique_ptr<DiscoveryRequest>> finished;
+    for (auto it = m_discoveryRequests.begin(); it != m_discoveryRequests.end();) {
+        if ((*it)->finished) {
+            finished.push_back(std::move(*it));
+            it = m_discoveryRequests.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (m_discoveryRequests.empty())
+        m_helperClientTimer.stop();
+
+    for (const auto &request : finished) {
+        // A request still open is cancelled here and calls back into the
+        // request, which is finished already and keeps its result.
+        UA_Client_delete(request->client);
+        request->client = nullptr;
+        reportDiscovery(*request);
+    }
+}
+
+void Open62541AsyncBackend::reportDiscovery(const DiscoveryRequest &request)
+{
+    const auto status = static_cast<QOpcUa::UaStatusCode>(request.status);
+
+    if (request.kind == DiscoveryRequest::Kind::Endpoints) {
+        if (request.status == UA_STATUSCODE_GOOD && request.endpoints.isEmpty()) {
+            qWarning() << "Server returned an empty endpoint list";
+        } else if (request.status != UA_STATUSCODE_GOOD) {
+            qWarning() << "Failed to retrieve endpoints from " << request.url.toString(QUrl::RemoveUserInfo).toUtf8().constData()
+                       << "with status" << UA_StatusCode_name(request.status);
+        }
+        emit endpointsRequestFinished(request.status == UA_STATUSCODE_GOOD ? request.endpoints
+                                                                            : QList<QOpcUaEndpointDescription>(),
+                                      status, request.url);
+    } else {
+        if (request.status != UA_STATUSCODE_GOOD)
+            qCDebug(QT_OPCUA_PLUGINS_OPEN62541) << "Failed to get servers:" << status;
+        emit findServersFinished(request.servers, status, request.url);
+    }
+}
+
+void Open62541AsyncBackend::asyncGetEndpointsCallback(UA_Client *client, void *userdata, UA_UInt32 requestId, void *response)
+{
+    Q_UNUSED(client);
+    Q_UNUSED(requestId);
+    auto request = static_cast<DiscoveryRequest *>(userdata);
+    if (request->finished)
+        return;
+
+    const auto res = static_cast<UA_GetEndpointsResponse *>(response);
+    request->finished = true;
+    request->status = res->responseHeader.serviceResult;
+    for (size_t i = 0; i < res->endpointsSize; ++i)
+        request->endpoints.append(QOpen62541ValueConverter::scalarToQt<QOpcUaEndpointDescription>(&res->endpoints[i]));
+}
+
+void Open62541AsyncBackend::asyncFindServersCallback(UA_Client *client, void *userdata, UA_UInt32 requestId, void *response)
+{
+    Q_UNUSED(client);
+    Q_UNUSED(requestId);
+    auto request = static_cast<DiscoveryRequest *>(userdata);
+    if (request->finished)
+        return;
+
+    const auto res = static_cast<UA_FindServersResponse *>(response);
+    request->finished = true;
+    request->status = res->responseHeader.serviceResult;
+    for (size_t i = 0; i < res->serversSize; ++i)
+        request->servers.append(QOpen62541ValueConverter::scalarToQt<QOpcUaApplicationDescription>(&res->servers[i]));
 }
 
 #ifdef UA_ENABLE_ENCRYPTION
@@ -2114,12 +2346,7 @@ void Open62541AsyncBackend::establishConnectionInternal(const QOpcUaAuthenticati
     if (!conf)
         return;
 
-    UA_StatusCode ret = UA_STATUSCODE_BADINTERNALERROR;
-    bool retry = false;
-
-    do {
-        retry = false;
-
+    {
         if (authInfo.authenticationType() == QOpcUaUserTokenPolicy::TokenType::Anonymous) {
             // Nothing to do, Anonymous is default
         } else if (authInfo.authenticationType() == QOpcUaUserTokenPolicy::TokenType::Username) {
@@ -2199,27 +2426,65 @@ void Open62541AsyncBackend::establishConnectionInternal(const QOpcUaAuthenticati
             return;
         }
 
-        ret = UA_Client_connect(m_uaclient, endpoint.endpointUrl().toUtf8().constData());
+    }
+
+    m_connectUrl = endpoint.endpointUrl().toUtf8();
+    startConnect();
+}
+
+void Open62541AsyncBackend::startConnect()
+{
+    const auto conf = UA_Client_getConfig(m_uaclient);
+    // The state callback reports the end of the connect (finishConnect()),
+    // and afterwards that the connection is gone.
+    conf->stateCallback = clientStateCallback;
+    conf->noReconnect = true;
+    m_connectState = ConnectState::Connecting;
+    m_connectDeadline = QDeadlineTimer(m_currentConnectionSettings.connectTimeout());
+
+    // Asynchronous: UA_Client_connect() would wait for the server's answers,
+    // up to the connect timeout, holding up the thread.
+    const UA_StatusCode result = UA_Client_connectAsync(m_uaclient, m_connectUrl.constData());
+    if (result != UA_STATUSCODE_GOOD) {
+        finishConnect(result);
+        return;
+    }
+    if (!m_clientIterateTimer.isActive())
+        m_clientIterateTimer.start(m_clientIterateInterval);
+    triggerIterateClient();
+}
+
+void Open62541AsyncBackend::finishConnect(UA_StatusCode ret)
+{
+    if (m_connectState != ConnectState::Connecting || !m_uaclient)
+        return;
+    m_connectState = ConnectState::Idle;
+
+    const auto conf = UA_Client_getConfig(m_uaclient);
 
 #ifdef UA_ENABLE_ENCRYPTION
-        if (ret == UA_STATUSCODE_BADCERTIFICATEUNTRUSTED) {
-            QOpcUaErrorState errorState;
-            errorState.setClientSideError(true);
-            errorState.setConnectionStep(QOpcUaErrorState::ConnectionStep::CertificateValidation);
-            errorState.setErrorCode(QOpcUa::UaStatusCode::BadCertificateUntrusted);
+    if (ret == UA_STATUSCODE_BADCERTIFICATEUNTRUSTED) {
+        QOpcUaErrorState errorState;
+        errorState.setClientSideError(true);
+        errorState.setConnectionStep(QOpcUaErrorState::ConnectionStep::CertificateValidation);
+        errorState.setErrorCode(QOpcUa::UaStatusCode::BadCertificateUntrusted);
 
-            emit QOpcUaBackend::connectError(&errorState);
+        emit QOpcUaBackend::connectError(&errorState);
 
-            if (errorState.ignoreError()) {
-                // Use the AcceptAll certificate verification
-                UA_CertificateGroup_AcceptAll(&conf->certificateVerification);
-                retry = true;
-            }
+        if (errorState.ignoreError()) {
+            // Use the AcceptAll certificate verification and connect again
+            // (iterateClient(), once the channel of this attempt is closed).
+            UA_CertificateGroup_AcceptAll(&conf->certificateVerification);
+            m_connectState = ConnectState::RetryPending;
+            return;
         }
+    }
 #endif
-    } while (retry);
 
     if (ret != UA_STATUSCODE_GOOD) {
+        m_clientIterateTimer.stop();
+        m_clientIterateOnDemandTimer.stop();
+        conf->stateCallback = nullptr;
         UA_Client_delete(m_uaclient);
         m_uaclient = nullptr;
         QOpcUaClient::ClientError error = QOpcUaClient::UnknownError;
@@ -2253,11 +2518,6 @@ void Open62541AsyncBackend::establishConnectionInternal(const QOpcUaAuthenticati
     using Timeout_t = decltype(conf->timeout);
     conf->timeout = qt_saturate<Timeout_t>(m_currentConnectionSettings.requestTimeout().count());
 
-    // Attach the client state callback after the successful connect
-    conf->stateCallback = clientStateCallback;
-    conf->noReconnect = true;
-
-    m_clientIterateTimer.start(m_clientIterateInterval);
     emit stateAndOrErrorChanged(QOpcUaClient::Connected, QOpcUaClient::NoError);
 }
 
