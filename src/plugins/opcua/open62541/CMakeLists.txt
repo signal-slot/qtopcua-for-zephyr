@@ -31,11 +31,22 @@ qt_internal_add_plugin(QOpen62541Plugin
 qt_internal_extend_target(QOpen62541Plugin CONDITION QT_FEATURE_open62541 AND NOT QT_FEATURE_system_open62541
     SOURCES
         ../../../3rdparty/open62541/open62541.h
-    ../../../3rdparty/open62541/open62541.c
     INCLUDE_DIRECTORIES
         ../../../3rdparty/open62541
     ATTRIBUTION_FILE_DIR_PATHS
         ../../../3rdparty/open62541
+)
+
+# On Zephyr, open62541 runs on Zephyr's sockets with its Zephyr
+# architecture (UA_ARCHITECTURE_ZEPHYR), whose code needs Zephyr's headers.
+# A Qt built outside the Zephyr application build does not have them
+# (QT_DEFER_ZEPHYR_RUNTIME): then open62541.c is left out here, and the
+# Zephyr application build compiles it, with the architecture of its
+# target.
+qt_internal_extend_target(QOpen62541Plugin CONDITION QT_FEATURE_open62541 AND NOT QT_FEATURE_system_open62541
+                                                     AND NOT (ZEPHYR AND QT_DEFER_ZEPHYR_RUNTIME)
+    SOURCES
+        ../../../3rdparty/open62541/open62541.c
 )
 
 set_source_files_properties(qopen62541valueconverter.cpp
