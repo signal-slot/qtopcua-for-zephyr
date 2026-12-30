@@ -88,6 +88,7 @@ Open62541AsyncBackend::~Open62541AsyncBackend()
     cleanupSubscriptions();
     if (m_uaclient)
         UA_Client_delete(m_uaclient);
+    m_asyncSubscriptionRequests.clear();
     // A request still open calls back into its DiscoveryRequest from
     // UA_Client_delete(), so the client goes first.
     for (const auto &request : m_discoveryRequests)
@@ -294,14 +295,19 @@ void Open62541AsyncBackend::enableMonitoring(quint64 handle, UA_NodeId id, QOpcU
             s.setStatusCode(QOpcUa::UaStatusCode::BadEntryExists);
             emit monitoringEnableDisable(handle, attribute, true, s);
         } else {
-            bool success = usedSubscription->addAttributeMonitoredItem(handle, attribute, id, settings);
-            if (success)
-                m_attributeMapping[handle][attribute] = usedSubscription;
+            // Set first: a monitored item that fails at once removes it again.
+            m_attributeMapping[handle][attribute] = usedSubscription;
+            if (!usedSubscription->addAttributeMonitoredItem(handle, attribute, id, settings))
+                removeAttributeMapping(handle, attribute, usedSubscription);
         }
     });
 
-    if (usedSubscription->monitoredItemsCount() == 0)
-        removeSubscription(usedSubscription->subscriptionId()); // No items were added
+    if (usedSubscription->monitoredItemsCount() == 0) { // No items were added
+        if (usedSubscription->isActive())
+            removeSubscription(usedSubscription->subscriptionId());
+        else
+            delete usedSubscription; // still being created: subscriptionCreated() deletes it on the server
+    }
 }
 
 void Open62541AsyncBackend::disableMonitoring(quint64 handle, QOpcUa::NodeAttributes attr)
@@ -357,36 +363,106 @@ QOpen62541Subscription *Open62541AsyncBackend::getSubscription(const QOpcUaMonit
     if (settings.subscriptionType() == QOpcUaMonitoringParameters::SubscriptionType::Shared) {
         // Requesting multiple subscriptions with publishing interval < minimum publishing interval breaks subscription sharing
         double interval = revisePublishingInterval(settings.publishingInterval(), m_minPublishingInterval);
-        for (auto entry : std::as_const(m_subscriptions)) {
+        // Also one the server has not created yet: its items wait for it.
+        for (auto entry : std::as_const(m_subscriptionsByKey)) {
             if (QtPrivate::fuzzyCompare(entry->interval(), interval) && entry->shared() == QOpcUaMonitoringParameters::SubscriptionType::Shared)
                 return entry;
         }
     }
 
-    QOpen62541Subscription *sub = new QOpen62541Subscription(this, settings);
-    UA_UInt32 id = sub->createOnServer();
-    if (!id) {
+    auto sub = new QOpen62541Subscription(this, settings);
+    if (!sub->createOnServer()) {
         delete sub;
         return nullptr;
     }
-    m_subscriptions[id] = sub;
-    if (sub->interval() > settings.publishingInterval()) // The publishing interval has been revised by the server.
-        m_minPublishingInterval = sub->interval();
     // This must be a queued connection to prevent the slot from being called while the client is inside UA_Client_run_iterate().
     QObject::connect(sub, &QOpen62541Subscription::timeout, this, &Open62541AsyncBackend::handleSubscriptionTimeout, Qt::QueuedConnection);
     return sub;
 }
 
+void Open62541AsyncBackend::subscriptionCreated(QOpen62541Subscription *sub, const UA_CreateSubscriptionResponse *response)
+{
+    if (!sub) {
+        // Removed while the request was open: delete it on the server too.
+        if (response->responseHeader.serviceResult == UA_STATUSCODE_GOOD && m_uaclient) {
+            UA_DeleteSubscriptionsRequest req;
+            UA_DeleteSubscriptionsRequest_init(&req);
+            UA_UInt32 id = response->subscriptionId;
+            req.subscriptionIdsSize = 1;
+            req.subscriptionIds = &id;
+            UA_UInt32 requestId = 0;
+            if (UA_Client_Subscriptions_delete_async(m_uaclient, req, nullptr, nullptr, &requestId) == UA_STATUSCODE_GOOD)
+                triggerIterateClient();
+        }
+        return;
+    }
+
+    const double requestedInterval = sub->interval();
+    if (!sub->handleCreated(response)) {
+        delete sub;
+        return;
+    }
+    m_subscriptions[sub->subscriptionId()] = sub;
+    if (sub->interval() > requestedInterval) // The publishing interval has been revised by the server.
+        m_minPublishingInterval = sub->interval();
+}
+
+quint64 Open62541AsyncBackend::registerSubscription(QOpen62541Subscription *sub)
+{
+    const quint64 key = ++m_nextSubscriptionKey;
+    m_subscriptionsByKey[key] = sub;
+    return key;
+}
+
+void Open62541AsyncBackend::unregisterSubscription(quint64 key)
+{
+    QOpen62541Subscription *sub = m_subscriptionsByKey.take(key);
+    if (sub && sub->subscriptionId() && m_subscriptions.value(sub->subscriptionId()) == sub)
+        m_subscriptions.remove(sub->subscriptionId());
+}
+
+QOpen62541Subscription *Open62541AsyncBackend::subscriptionForServerId(UA_UInt32 subscriptionId) const
+{
+    return m_subscriptions.value(subscriptionId);
+}
+
+void Open62541AsyncBackend::addSubscriptionRequest(UA_UInt32 requestId, quint64 subscriptionKey, SubscriptionResponseHandler handler)
+{
+    m_asyncSubscriptionRequests[requestId] = { subscriptionKey, std::move(handler) };
+}
+
+void Open62541AsyncBackend::handleSubscriptionResponse(UA_UInt32 requestId, void *response)
+{
+    const AsyncSubscriptionRequest request = m_asyncSubscriptionRequests.take(requestId);
+    if (!request.handler)
+        return;
+    request.handler(m_subscriptionsByKey.value(request.subscriptionKey), response);
+
+    // A subscription without monitored items is deleted, as before; an answer
+    // can take its last one away (a failed creation).
+    QOpen62541Subscription *sub = m_subscriptionsByKey.value(request.subscriptionKey);
+    if (sub && sub->isActive() && sub->monitoredItemsCount() == 0)
+        removeSubscription(sub->subscriptionId());
+}
+
+void Open62541AsyncBackend::removeAttributeMapping(quint64 handle, QOpcUa::NodeAttribute attr, QOpen62541Subscription *sub)
+{
+    auto nodeEntry = m_attributeMapping.find(handle);
+    if (nodeEntry == m_attributeMapping.end() || nodeEntry->value(attr) != sub)
+        return;
+    nodeEntry->remove(attr);
+    if (nodeEntry->isEmpty())
+        m_attributeMapping.erase(nodeEntry);
+}
+
 bool Open62541AsyncBackend::removeSubscription(UA_UInt32 subscriptionId)
 {
-    auto sub = m_subscriptions.find(subscriptionId);
-    if (sub != m_subscriptions.end()) {
-        sub.value()->removeOnServer();
-        delete sub.value();
-        m_subscriptions.remove(subscriptionId);
-        return true;
-    }
-    return false;
+    QOpen62541Subscription *sub = m_subscriptions.take(subscriptionId);
+    if (!sub)
+        return false;
+    sub->removeOnServer();
+    delete sub;
+    return true;
 }
 
 void Open62541AsyncBackend::callMethod(quint64 handle, UA_NodeId objectId, UA_NodeId methodId, QList<QOpcUa::TypedVariant> args)
@@ -1316,16 +1392,20 @@ void Open62541AsyncBackend::triggerIterateClient()
     }
 }
 
-void Open62541AsyncBackend::handleSubscriptionTimeout(QOpen62541Subscription *sub, QList<std::pair<quint64, QOpcUa::NodeAttribute>> items)
+void Open62541AsyncBackend::handleSubscriptionTimeout(quint32 subscriptionId)
 {
-    for (auto it : std::as_const(items)) {
-        auto item = m_attributeMapping.find(it.first);
-        if (item == m_attributeMapping.end())
-            continue;
-        item->remove(it.second);
+    // Deleted meanwhile, as the signal is queued.
+    QOpen62541Subscription *sub = m_subscriptions.value(subscriptionId);
+    if (!sub)
+        return;
+    for (auto nodeEntry = m_attributeMapping.begin(); nodeEntry != m_attributeMapping.end();) {
+        nodeEntry->removeIf([sub](const auto &entry) { return entry.value() == sub; });
+        if (nodeEntry->isEmpty())
+            nodeEntry = m_attributeMapping.erase(nodeEntry);
+        else
+            ++nodeEntry;
     }
-    m_subscriptions.remove(sub->subscriptionId());
-    delete sub;
+    removeSubscription(subscriptionId); // the items get BadTimeout
 }
 
 QOpen62541Subscription *Open62541AsyncBackend::getSubscriptionForItem(quint64 handle, QOpcUa::NodeAttribute attr)
@@ -1344,7 +1424,14 @@ QOpen62541Subscription *Open62541AsyncBackend::getSubscriptionForItem(quint64 ha
 
 void Open62541AsyncBackend::cleanupSubscriptions()
 {
-    qDeleteAll(m_subscriptions);
+    // The session is closed or gone, and closing it deletes its subscriptions
+    // on the server (CloseSession with deleteSubscriptions), so nothing is
+    // sent. Requests still open get their answer or are cancelled later.
+    const auto subscriptions = m_subscriptionsByKey.values();
+    for (auto sub : subscriptions) {
+        sub->removeLocally(QOpcUa::UaStatusCode::BadDisconnect);
+        delete sub;
+    }
     m_subscriptions.clear();
     m_attributeMapping.clear();
     m_minPublishingInterval = 0;
@@ -1990,6 +2077,9 @@ void Open62541AsyncBackend::deleteClient(QOpcUaClient::ClientError error)
     UA_Client_getConfig(m_uaclient)->stateCallback = nullptr;
     UA_Client_delete(m_uaclient);
     m_uaclient = nullptr;
+    // UA_Client_delete() has answered every request; a request id of the next client
+    // must not find an old one.
+    m_asyncSubscriptionRequests.clear();
     emit stateAndOrErrorChanged(QOpcUaClient::Disconnected, error);
 
     // connectToEndpoint() while a connection was open or opening.

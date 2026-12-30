@@ -14,6 +14,7 @@
 #include <QtCore/qstring.h>
 #include <QtCore/qtimer.h>
 
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -64,7 +65,7 @@ public Q_SLOTS:
     bool removeSubscription(UA_UInt32 subscriptionId);
     void iterateClient();
     void triggerIterateClient();
-    void handleSubscriptionTimeout(QOpen62541Subscription *sub, QList<std::pair<quint64, QOpcUa::NodeAttribute>> items);
+    void handleSubscriptionTimeout(quint32 subscriptionId);
     void cleanupSubscriptions();
 
     // Register and unregister nodes
@@ -89,6 +90,17 @@ public Q_SLOTS:
     static void asyncReadHistoryEventsCallback(UA_Client *client, void *userdata, UA_UInt32 requestId, void *response);
 
 public:
+    // Requests of QOpen62541Subscription. The handler gets the subscription,
+    // or nullptr if it has been deleted meanwhile, and the response.
+    using SubscriptionResponseHandler = std::function<void(QOpen62541Subscription *, void *)>;
+    void addSubscriptionRequest(UA_UInt32 requestId, quint64 subscriptionKey, SubscriptionResponseHandler handler);
+    void handleSubscriptionResponse(UA_UInt32 requestId, void *response);
+    quint64 registerSubscription(QOpen62541Subscription *sub);
+    void unregisterSubscription(quint64 key);
+    QOpen62541Subscription *subscriptionForServerId(UA_UInt32 subscriptionId) const;
+    void subscriptionCreated(QOpen62541Subscription *sub, const UA_CreateSubscriptionResponse *response);
+    void removeAttributeMapping(quint64 handle, QOpcUa::NodeAttribute attr, QOpen62541Subscription *sub);
+
     UA_Client *m_uaclient;
     QOpen62541Client *m_clientImpl;
     quint32 m_clientIterateInterval;
@@ -258,6 +270,16 @@ private:
         QOpcUaHistoryReadEventRequest historyReadEventRequest;
     };
     QMap<quint32, AsyncReadHistoryEventsContext> m_asyncReadHistoryEventsContext;
+
+    struct AsyncSubscriptionRequest {
+        quint64 subscriptionKey = 0;
+        SubscriptionResponseHandler handler;
+    };
+    QHash<quint32, AsyncSubscriptionRequest> m_asyncSubscriptionRequests;
+    // Every QOpen62541Subscription object, also those waiting for the server
+    // to create them. A key is never used twice.
+    QHash<quint64, QOpen62541Subscription *> m_subscriptionsByKey;
+    quint64 m_nextSubscriptionKey = 0;
 };
 
 QT_END_NAMESPACE
